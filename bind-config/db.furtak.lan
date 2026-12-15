@@ -9,7 +9,7 @@
 ; który przechowuje odpowiedzi w swojej pamięci podręcznej.
 $TTL 300
 @   IN  SOA ns1.furtak.lan. admin.furtak.lan. (
-            2026121501 ; Serial
+            2026121502 ; Serial
             3600       ; Refresh
             600        ; Retry
             604800     ; Expire
