@@ -1,0 +1,334 @@
+# ==============================================================================
+# GitHub Actions CI/CD - Zespół DNS (Część 3 Projektu)
+# Ścieżka docelowa w repozytorium dns_furtak: .github/workflows/dns_ci_cd.yml
+#
+# TODO przed pierwszym commitem:
+#   Zamień wszędzie placeholder `furtak` na swoje furtak (małymi literami,
+#   bez polskich znaków) oraz sprawdź w README.md z materialy_startowe.zip
+#   dokładne nazwy plików stref, nazwę kontenera BIND i porty w compose/Dockerfile.
+# ==============================================================================
+
+name: "DNS CI/CD (Walidacja -> Build -> TEST -> PROD)"
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "bind-config/**"
+      - "Dockerfile*"
+      - "docker-compose*"
+      - ".github/workflows/dns_ci_cd.yml"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "bind-config/**"
+      - "Dockerfile*"
+      - "docker-compose*"
+      - ".github/workflows/dns_ci_cd.yml"
+  schedule:
+    # Codziennie o 03:00 UTC - nocna przebudowa bez cache i wdrożenie tylko na TEST
+    - cron: "0 3 * * *"
+
+env:
+  # TODO: Ustaw dokładnie swoją domenę i prefiks nazwiska (bez polskich znaków)
+  DOMENA: "furtak.lan"
+  REJESTR_OBRAZ: "dns_furtak"
+  # TODO: Zweryfikuj w materialy_startowe.zip dokładne IP maszyn TEST i PROD
+  IP_TEST: "192.168.60.13"
+  IP_PROD: "192.168.60.14"
+
+jobs:
+  # ----------------------------------------------------------------------------
+  # 1. Walidacja konfiguracji BIND, numerów SOA i Dockerfile
+  # BEZPIECZEŃSTWO: ZAWSZE ubuntu-latest (nigdy self-hosted dla PR!)
+  # ----------------------------------------------------------------------------
+  validate_dns_matrix:
+    name: "Walidacja (${{ matrix.typ }})"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - typ: "named-checkconf"
+            cmd: "named-checkconf /etc/bind/named.conf"
+          - typ: "strefa-wprost"
+            cmd: "named-checkzone ${{ env.DOMENA }} /etc/bind/db.${{ env.DOMENA }}"
+          - typ: "strefa-odwrotna"
+            cmd: "named-checkzone 60.168.192.in-addr.arpa /etc/bind/db.60.168.192"
+    steps:
+      - name: Checkout repozytorium
+        uses: actions/checkout@v4
+
+      - name: Budowanie tymczasowego obrazu i walidacja (${{ matrix.typ }})
+        run: |
+          docker build -q -t dns-ci-check .
+          docker run --rm dns-ci-check ${{ matrix.cmd }}
+
+  validate_soa_and_docker:
+    name: "Kontrola numeru SOA oraz Hadolint Dockerfile"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repozytorium (historia dla porównania SOA)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: "[BONUS] Skanowanie repozytorium pod kątem sekretów (gitleaks)"
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/repo" zricethezav/gitleaks:latest detect --source="/repo" --verbose
+
+      - name: Walidacja pliku Dockerfile (Hadolint)
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile
+          # Opcjonalnie ignoruj drobne ostrzeżenia przypinania wersji apt, jeśli występują w bazowym Dockerfile
+          failure-threshold: warning
+
+      - name: Weryfikacja wzrostu numeru Serial w SOA przy zmianie plików strefy
+        run: |
+          BASE_REF="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if [ -z "$BASE_REF" ] || [ "$BASE_REF" = "0000000000000000000000000000000000000000" ]; then
+            echo "Pierwszy commit lub harmonogram — pomijam porównanie SOA diff."
+            exit 0
+          fi
+
+          ZMIENIONE_STREFY=$(git diff --name-only "$BASE_REF" HEAD -- 'bind-config/db.*' || true)
+          if [ -z "$ZMIENIONE_STREFY" ]; then
+            echo "Brak zmian w plikach strefy DNS."
+            exit 0
+          fi
+
+          extract_serial() {
+            # Wyciąga liczbę przed komentarzem '; Serial' lub pierwszą liczbę po znaku '(' w bloku SOA
+            awk '
+              /SOA/ { in_soa=1 }
+              in_soa && /[0-9]+/ {
+                if (match($0, /[0-9]{4,}/)) {
+                  print substr($0, RSTART, RLENGTH)
+                  exit
+                }
+              }
+            ' "$1"
+          }
+
+          for plik in $ZMIENIONE_STREFY; do
+            if [ ! -f "$plik" ]; then continue; fi
+            if ! git cat-file -e "${BASE_REF}:${plik}" 2>/dev/null; then
+              echo "Nowy plik strefy $plik — pomijam diff."
+              continue
+            fi
+
+            git show "${BASE_REF}:${plik}" > /tmp/old_zone.txt
+            OLD_SERIAL=$(extract_serial /tmp/old_zone.txt)
+            NEW_SERIAL=$(extract_serial "$plik")
+
+            echo "Plik $plik -> Stary Serial: ${OLD_SERIAL:-BRAK} | Nowy Serial: ${NEW_SERIAL:-BRAK}"
+            if [ -z "$OLD_SERIAL" ] || [ -z "$NEW_SERIAL" ]; then
+              echo "::error::Nie udało się odczytać numeru Serial SOA w $plik!"
+              exit 1
+            fi
+            if [ "$NEW_SERIAL" -le "$OLD_SERIAL" ]; then
+              echo "::error::Serial w $plik ($NEW_SERIAL) NIE jest większy od poprzedniego ($OLD_SERIAL)!"
+              exit 1
+            fi
+          done
+
+  # ----------------------------------------------------------------------------
+  # 2. Budowanie i publikacja obrazu na Docker Hub (NIE uruchamia się na PR!)
+  # ----------------------------------------------------------------------------
+  build_and_push:
+    name: "Build i Push obrazu DNS na Docker Hub"
+    needs: [validate_dns_matrix, validate_soa_and_docker]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.meta.outputs.unique_tag }}
+      full_image: ${{ steps.meta.outputs.full_image }}
+    steps:
+      - name: Checkout repozytorium
+        uses: actions/checkout@v4
+
+      - name: Wygenerowanie unikalnego tagu b<run>-<sha>
+        id: meta
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          UNIQUE_TAG="b${{ github.run_number }}-${SHORT_SHA}"
+          # UWAGA (projekt.txt L546): DOCKERHUB_USERNAME trzymaj jako Variable (vars), NIE Secret, aby GitHub nie wycinał outputs!
+          FULL_NAME="${{ vars.DOCKERHUB_USERNAME }}/${{ env.REJESTR_OBRAZ }}"
+          echo "unique_tag=${UNIQUE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "full_image=${FULL_NAME}:${UNIQUE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "latest_image=${FULL_NAME}:latest" >> "$GITHUB_OUTPUT"
+          echo "Tag wygenerowany: ${FULL_NAME}:${UNIQUE_TAG}"
+
+      - name: Logowanie do Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Zabezpieczenie przed nadpisaniem istniejącego tagu (re-run guard)
+        id: check_exists
+        run: |
+          if docker manifest inspect "${{ steps.meta.outputs.full_image }}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "UWAGA: Obraz ${{ steps.meta.outputs.full_image }} już istnieje w Docker Hub! Pomijam nadpisanie."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "Obraz nie istnieje jeszcze w Docker Hub — przystępuję do budowania."
+          fi
+
+      - name: Konfiguracja Docker Buildx
+        if: steps.check_exists.outputs.exists == 'false'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Określenie listy tagów (latest tylko dla push na main, bez schedule)
+        id: tag_list
+        if: steps.check_exists.outputs.exists == 'false'
+        run: |
+          TAGS="${{ steps.meta.outputs.full_image }}"
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            TAGS="${TAGS},${{ steps.meta.outputs.latest_image }}"
+          fi
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+
+      - name: Budowanie obrazu lokalnie do skanu bezpieczeństwa (GHA cache lub no-cache w schedule)
+        if: steps.check_exists.outputs.exists == 'false'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          push: false
+          tags: ${{ steps.meta.outputs.full_image }}
+          no-cache: ${{ github.event_name == 'schedule' }}
+          pull: ${{ github.event_name == 'schedule' }}
+          cache-from: ${{ github.event_name == 'schedule' && '' || 'type=gha' }}
+          cache-to: ${{ github.event_name == 'schedule' && '' || 'type=gha,mode=max' }}
+
+      - name: "[BONUS +2 pkt] Skan podatności obrazu przez Trivy (blokada CRITICAL przed push)"
+        if: steps.check_exists.outputs.exists == 'false'
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ steps.meta.outputs.full_image }}
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: "CRITICAL"
+
+      - name: Publikacja obrazu na Docker Hub (dopiero po przejściu Trivy)
+        if: steps.check_exists.outputs.exists == 'false'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.tag_list.outputs.tags }}
+          no-cache: ${{ github.event_name == 'schedule' }}
+          cache-from: ${{ github.event_name == 'schedule' && '' || 'type=gha' }}
+
+  # ----------------------------------------------------------------------------
+  # 3. Wdrożenie na środowisko TESTOWE (self-hosted runner test_furtak)
+  # ----------------------------------------------------------------------------
+  deploy_test:
+    name: "Wdrożenie DNS na TEST"
+    needs: build_and_push
+    if: github.event_name != 'pull_request'
+    # TODO: Zweryfikuj etykietę runnera: test_furtak
+    runs-on: [self-hosted, test_furtak]
+    environment: Testowe
+    concurrency:
+      group: deploy-dns-test
+      cancel-in-progress: false
+    steps:
+      - name: Checkout (pobranie docker-compose.yml)
+        uses: actions/checkout@v4
+
+      - name: Pobranie obrazu dokładnego tagu i start docker compose (${{ needs.build_and_push.outputs.full_image }})
+        run: |
+          export OBRAZ="${{ vars.DOCKERHUB_USERNAME }}/${{ env.REJESTR_OBRAZ }}"
+          export TAG="${{ needs.build_and_push.outputs.image_tag }}"
+          docker compose pull
+          docker compose up -d
+
+      - name: Weryfikacja DNS na TEST za pomocą dig (A, PTR, SOA)
+        run: |
+          sleep 3
+          # Sprawdź A www.furtak.lan = PROD IP
+          RES_A=$(dig @127.0.0.1 "www.${{ env.DOMENA }}" A +short)
+          echo "A www.${{ env.DOMENA }} -> $RES_A"
+          [ "$RES_A" = "${{ env.IP_PROD }}" ] || { echo "::error::Oczekiwano IP_PROD (${{ env.IP_PROD }}), otrzymano: $RES_A"; exit 1; }
+
+          # Sprawdź PTR dla PROD IP
+          RES_PTR=$(dig @127.0.0.1 -x "${{ env.IP_PROD }}" +short)
+          echo "PTR ${{ env.IP_PROD }} -> $RES_PTR"
+          echo "$RES_PTR" | grep -q "prod.${{ env.DOMENA }}." || { echo "::error::Błędny rekord PTR: $RES_PTR"; exit 1; }
+
+          # Sprawdź SOA strefy
+          RES_SOA=$(dig @127.0.0.1 "${{ env.DOMENA }}" SOA +short)
+          echo "SOA -> $RES_SOA"
+          [ -n "$RES_SOA" ] || { echo "::error::Brak odpowiedzi SOA!"; exit 1; }
+
+  # ----------------------------------------------------------------------------
+  # 4. Wdrożenie na środowisko PRODUKCYJNE (bramka akceptacji, pomijane dla schedule)
+  # ----------------------------------------------------------------------------
+  deploy_prod:
+    name: "Wdrożenie DNS na PROD"
+    needs: [build_and_push, deploy_test]
+    if: github.event_name != 'pull_request' && github.event_name != 'schedule'
+    # TODO: Zweryfikuj etykietę runnera: prod_furtak
+    runs-on: [self-hosted, prod_furtak]
+    environment: Produkcyjne
+    concurrency:
+      group: deploy-dns-prod
+      cancel-in-progress: false
+    steps:
+      - name: Checkout (pobranie docker-compose.yml)
+        uses: actions/checkout@v4
+
+      - name: Pobranie i podmiana obrazu przez docker compose (${{ needs.build_and_push.outputs.full_image }})
+        run: |
+          export OBRAZ="${{ vars.DOCKERHUB_USERNAME }}/${{ env.REJESTR_OBRAZ }}"
+          export TAG="${{ needs.build_and_push.outputs.image_tag }}"
+          docker compose pull
+          docker compose up -d
+
+      - name: Weryfikacja DNS na PROD za pomocą dig (A, PTR, SOA)
+        run: |
+          sleep 3
+          RES_A=$(dig @127.0.0.1 "www.${{ env.DOMENA }}" A +short)
+          echo "PROD A www.${{ env.DOMENA }} -> $RES_A"
+          [ "$RES_A" = "${{ env.IP_PROD }}" ] || { echo "::error::Oczekiwano IP_PROD (${{ env.IP_PROD }}), otrzymano: $RES_A"; exit 1; }
+
+          RES_PTR=$(dig @127.0.0.1 -x "${{ env.IP_PROD }}" +short)
+          echo "PROD PTR -> $RES_PTR"
+          echo "$RES_PTR" | grep -q "prod.${{ env.DOMENA }}." || { echo "::error::Błędny PTR na PROD: $RES_PTR"; exit 1; }
+
+          RES_SOA=$(dig @127.0.0.1 "${{ env.DOMENA }}" SOA +short)
+          echo "PROD SOA -> $RES_SOA"
+          [ -n "$RES_SOA" ] || { echo "::error::Brak SOA na PROD!"; exit 1; }
+
+  # ----------------------------------------------------------------------------
+  # 5. Powiadomienie e-mail przy awarii dowolnego kroku potoku
+  # ----------------------------------------------------------------------------
+  notify_failure:
+    name: "Alert e-mail przy awarii"
+    needs: [validate_dns_matrix, validate_soa_and_docker, build_and_push, deploy_test, deploy_prod]
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wysłanie powiadomienia e-mail SMTP
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: ${{ secrets.SMTP_SERVER }}
+          server_port: ${{ secrets.SMTP_PORT }}
+          username: ${{ secrets.SMTP_USER }}
+          password: ${{ secrets.SMTP_PASSWORD }}
+          subject: "[ALARM DNS] Awaria workflow: ${{ github.workflow }} (#${{ github.run_number }})"
+          to: ${{ secrets.NOTIFY_EMAIL }}
+          from: "GitHub Actions DNS <${{ secrets.SMTP_USER }}>"
+          body: |
+            Awaria wdrożenia usługi DNS w repozytorium ${{ github.repository }}.
+            Gałąź / Tag: ${{ github.ref_name }}
+            Commit: ${{ github.sha }}
+            Autor: ${{ github.actor }}
+            Szczegóły: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

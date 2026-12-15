@@ -1,0 +1,140 @@
+# ==============================================================================
+# GitHub Actions Ręczne Wdrożenie / Rollback - Zespół DNS (Część 3 - G6)
+# Ścieżka docelowa w repozytorium dns_furtak: .github/workflows/dns_manual_deploy.yml
+#
+# Opis:
+#   Pozwala ręcznie wdrożyć lub wycofać (rollback) DNS do istniejącego tagu
+#   z Docker Hub (bez ponownego budowania obrazu!).
+# ==============================================================================
+
+name: "DNS Ręczne Wdrożenie / Rollback (workflow_dispatch)"
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag_unikalny:
+        description: "Istniejący tag w Docker Hub (np. b12-a1b2c3d lub v1.0.0)"
+        required: true
+        type: string
+      srodowisko:
+        description: "Docelowe środowisko wdrożenia"
+        required: true
+        type: choice
+        default: "Testowe"
+        options:
+          - Testowe
+          - Produkcyjne
+
+env:
+  # TODO: Zamień `furtak` na swoje furtak
+  DOMENA: "furtak.lan"
+  REJESTR_OBRAZ: "dns_furtak"
+  IP_PROD: "192.168.60.14"
+
+jobs:
+  verify_tag_exists:
+    name: "Weryfikacja istnienia tagu na Docker Hub"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repozytorium (do mapowania tagu semver na commit)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Logowanie do Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Sprawdzenie czy obraz ${{ inputs.tag_unikalny }} istnieje
+        run: |
+          IMAGE="${{ vars.DOCKERHUB_USERNAME }}/${{ env.REJESTR_OBRAZ }}:${{ inputs.tag_unikalny }}"
+          if ! docker manifest inspect "$IMAGE" >/dev/null 2>&1; then
+            echo "::error::Tag $IMAGE NIE istnieje w Docker Hub! Przerwano bez przebudowy."
+            exit 1
+          fi
+          echo "Potwierdzono obecność obrazu: $IMAGE"
+
+      - name: "[BONUS +1 pkt] Weryfikacja wcześniejszego testu w środowisku Testowe (dla PROD)"
+        if: inputs.srodowisko == 'Produkcyjne'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ inputs.tag_unikalny }}"
+          TARGET_SHA=$(git rev-list -n 1 "$TAG" 2>/dev/null || echo "${TAG##*-}")
+          DEPS=$(gh api "repos/${{ github.repository }}/deployments?environment=Testowe&per_page=40")
+          PASSED=$(echo "$DEPS" | jq -r --arg s "$TARGET_SHA" '.[] | select(.sha | startswith($s)) | .id' | while read -r did; do
+            ST=$(gh api "repos/${{ github.repository }}/deployments/${did}/statuses" --jq '.[0].state')
+            if [ "$ST" = "success" ]; then echo "OK"; break; fi
+          done)
+          if [ "$PASSED" != "OK" ]; then
+            echo "::error::Tag $TAG ($TARGET_SHA) NIE przeszedł wcześniej pomyślnego wdrożenia na środowisku Testowe!"
+            exit 1
+          fi
+          echo "[OK] Potwierdzono wcześniejszy pomyślny test tagu $TAG w środowisku Testowe!"
+
+  manual_deploy_test:
+    name: "Ręczny Deploy / Rollback -> TEST (${{ inputs.tag_unikalny }})"
+    needs: verify_tag_exists
+    if: inputs.srodowisko == 'Testowe'
+    runs-on: [self-hosted, test_furtak]
+    environment: Testowe
+    concurrency:
+      group: deploy-dns-test
+      cancel-in-progress: false
+    steps:
+      - name: Checkout (docker-compose.yml)
+        uses: actions/checkout@v4
+
+      - name: Wdrożenie wskazanego tagu na TEST
+        run: |
+          export OBRAZ="${{ vars.DOCKERHUB_USERNAME }}/${{ env.REJESTR_OBRAZ }}"
+          export TAG="${{ inputs.tag_unikalny }}"
+          docker compose pull
+          docker compose up -d
+          sleep 3
+          dig @127.0.0.1 "www.${{ env.DOMENA }}" A +short
+          dig @127.0.0.1 "${{ env.DOMENA }}" SOA +short
+
+  manual_deploy_prod:
+    name: "Ręczny Deploy / Rollback -> PROD (${{ inputs.tag_unikalny }})"
+    needs: verify_tag_exists
+    if: inputs.srodowisko == 'Produkcyjne'
+    runs-on: [self-hosted, prod_furtak]
+    environment: Produkcyjne
+    concurrency:
+      group: deploy-dns-prod
+      cancel-in-progress: false
+    steps:
+      - name: Checkout (docker-compose.yml)
+        uses: actions/checkout@v4
+
+      - name: Wdrożenie wskazanego tagu na PROD
+        run: |
+          export OBRAZ="${{ vars.DOCKERHUB_USERNAME }}/${{ env.REJESTR_OBRAZ }}"
+          export TAG="${{ inputs.tag_unikalny }}"
+          docker compose pull
+          docker compose up -d
+          sleep 3
+          RES_A=$(dig @127.0.0.1 "www.${{ env.DOMENA }}" A +short)
+          echo "PROD A www.${{ env.DOMENA }} -> $RES_A"
+          [ "$RES_A" = "${{ env.IP_PROD }}" ] || exit 1
+
+  notify_manual_failure:
+    name: "Alert e-mail przy awarii ręcznego wdrożenia"
+    needs: [verify_tag_exists, manual_deploy_test, manual_deploy_prod]
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wysłanie powiadomienia e-mail SMTP
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: ${{ secrets.SMTP_SERVER }}
+          server_port: ${{ secrets.SMTP_PORT }}
+          username: ${{ secrets.SMTP_USER }}
+          password: ${{ secrets.SMTP_PASSWORD }}
+          subject: "[ALARM DNS ROLLBACK/DEPLOY] Awaria na ${{ inputs.srodowisko }} (tag ${{ inputs.tag_unikalny }})"
+          to: ${{ secrets.NOTIFY_EMAIL }}
+          from: "GitHub Actions DNS <${{ secrets.SMTP_USER }}>"
+          body: "Szczegóły: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

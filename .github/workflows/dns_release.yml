@@ -1,0 +1,87 @@
+# ==============================================================================
+# GitHub Actions Release (Semver v*.*.*) - Zespół DNS (Część 3 + Bonus Release)
+# Ścieżka docelowa w repozytorium dns_furtak: .github/workflows/dns_release.yml
+#
+# Opis:
+#   Push tagu v*.*.* uruchamia WYŁĄCZNIE budowanie i publikację obrazu
+#   (bez automatycznego wdrożenia na TEST/PROD — wymaganie G3),
+#   chroni przed nadpisaniem istniejącego tagu semver (wymaganie G4),
+#   a dodatkowo tworzy GitHub Release (+1 pkt bonus).
+# ==============================================================================
+
+name: "DNS Release (Semver Build & Push)"
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+env:
+  REJESTR_OBRAZ: "dns_furtak"
+
+jobs:
+  build_release_image:
+    name: "Build i Push tagu Semver ${{ github.ref_name }}"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repozytorium
+        uses: actions/checkout@v4
+
+      - name: Logowanie do Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Blokada nadpisania istniejącego tagu Semver
+        run: |
+          TAG_SEMVER="${{ github.ref_name }}"
+          IMAGE="${{ vars.DOCKERHUB_USERNAME }}/${{ env.REJESTR_OBRAZ }}:${TAG_SEMVER}"
+          if docker manifest inspect "$IMAGE" >/dev/null 2>&1; then
+            echo "::error::BŁĄD BEZPIECZEŃSTWA (G4): Tag semver $IMAGE już istnieje w Docker Hub! Zabraniam nadpisania."
+            exit 1
+          fi
+          echo "Tag $IMAGE jest wolny — można bezpiecznie opublikować."
+
+      - name: Konfiguracja Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Budowanie i wypychanie obrazu z tagiem Semver
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ vars.DOCKERHUB_USERNAME }}/${{ env.REJESTR_OBRAZ }}:${{ github.ref_name }}
+            ${{ vars.DOCKERHUB_USERNAME }}/${{ env.REJESTR_OBRAZ }}:b${{ github.run_number }}-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: "[ZD-BONUS +1 pkt] Utworzenie GitHub Release dla tagu"
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          body: |
+            Opublikowano wersję obrazu DNS: `${{ vars.DOCKERHUB_USERNAME }}/${{ env.REJESTR_OBRAZ }}:${{ github.ref_name }}`.
+            Wdrożenie wersji należy wykonać ręcznie przez workflow `dns_manual_deploy.yml` podając tag `${{ github.ref_name }}`.
+
+  notify_release_failure:
+    name: "Alert e-mail przy awarii Release"
+    needs: build_release_image
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wysłanie powiadomienia e-mail SMTP
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: ${{ secrets.SMTP_SERVER }}
+          server_port: ${{ secrets.SMTP_PORT }}
+          username: ${{ secrets.SMTP_USER }}
+          password: ${{ secrets.SMTP_PASSWORD }}
+          subject: "[ALARM DNS RELEASE] Awaria publikacji tagu ${{ github.ref_name }}"
+          to: ${{ secrets.NOTIFY_EMAIL }}
+          from: "GitHub Actions DNS <${{ secrets.SMTP_USER }}>"
+          body: "Szczegóły: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
