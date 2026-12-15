@@ -54,7 +54,7 @@ jobs:
           - typ: "named-checkconf"
             cmd: "named-checkconf /etc/bind/named.conf"
           - typ: "strefa-wprost"
-            cmd: "named-checkzone ${{ env.DOMENA }} /etc/bind/db.${{ env.DOMENA }}"
+            cmd: 'named-checkzone "$DOMENA" "/etc/bind/db.$DOMENA"'
           - typ: "strefa-odwrotna"
             cmd: "named-checkzone 60.168.192.in-addr.arpa /etc/bind/db.60.168.192"
     steps:
@@ -64,7 +64,7 @@ jobs:
       - name: Budowanie tymczasowego obrazu i walidacja (${{ matrix.typ }})
         run: |
           docker build -q -t dns-ci-check .
-          docker run --rm dns-ci-check ${{ matrix.cmd }}
+          docker run --rm -e DOMENA="${{ env.DOMENA }}" dns-ci-check sh -c '${{ matrix.cmd }}'
 
   validate_soa_and_docker:
     name: "Kontrola numeru SOA oraz Hadolint Dockerfile"
