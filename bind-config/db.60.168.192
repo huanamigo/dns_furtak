@@ -1,0 +1,20 @@
+; Strefa odwrotna 60.168.192.in-addr.arpa (sieć 192.168.60.0/24)
+;
+; UWAGA: przy KAŻDEJ zmianie tego pliku należy zwiększyć numer seryjny (Serial)!
+$TTL 300
+@   IN  SOA ns1.furtak.lan. admin.furtak.lan. (
+            2026121501 ; Serial
+            3600       ; Refresh
+            600        ; Retry
+            604800     ; Expire
+            60 )       ; Negative Cache TTL
+;
+@                   IN  NS      ns1.furtak.lan.
+;
+; Ostatni oktet adresu IP -> nazwa hosta
+11	IN  PTR     jenkins.furtak.lan.
+12	IN  PTR     agent.furtak.lan.
+13	IN  PTR     test.furtak.lan.
+14	IN  PTR     prod.furtak.lan.
+15	IN  PTR     agh.furtak.lan.
+16	IN  PTR     gitlab.furtak.lan.
