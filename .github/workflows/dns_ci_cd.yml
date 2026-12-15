@@ -208,13 +208,12 @@ jobs:
 
       - name: "[BONUS +2 pkt] Skan podatności obrazu przez Trivy (blokada CRITICAL przed push)"
         if: steps.check_exists.outputs.exists == 'false'
-        uses: aquasecurity/trivy-action@0.28.0
-        with:
-          image-ref: ${{ steps.meta.outputs.full_image }}
-          format: "table"
-          exit-code: "1"
-          ignore-unfixed: true
-          severity: "CRITICAL"
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:latest image \
+            --exit-code 1 \
+            --ignore-unfixed \
+            --severity CRITICAL \
+            "${{ steps.meta.outputs.full_image }}"
 
       - name: Publikacja obrazu na Docker Hub (dopiero po przejściu Trivy)
         if: steps.check_exists.outputs.exists == 'false'
